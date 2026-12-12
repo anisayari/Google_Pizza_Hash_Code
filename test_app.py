@@ -1,16 +1,45 @@
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from functools import lru_cache
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from app import construct_output_file, read_input_file, solve
+from app import AmazingPizza, construct_output_file, pair_scores, read_input_file, solve, strip_scores
+
+
+def exhaustive_score(board, minimum, limit):
+    """Small independent oracle over all possible sets of disjoint cuts."""
+    height, width = board.shape
+    valid = []
+    for r in range(height):
+        for c in range(width):
+            for bottom in range(r, height):
+                for right in range(c, width):
+                    part = board[r:bottom + 1, c:right + 1]
+                    if part.size > limit or not minimum <= part.sum() <= part.size - minimum:
+                        continue
+                    mask = sum(
+                        1 << (i * width + j)
+                        for i in range(r, bottom + 1)
+                        for j in range(c, right + 1)
+                    )
+                    valid.append((mask, part.size))
+
+    @lru_cache(None)
+    def search(used):
+        return max((area + search(used | mask) for mask, area in valid if not used & mask), default=0)
+
+    return search(0)
 
 
 class SolverTest(unittest.TestCase):
-    def assert_solution(self, pizza, minimum, limit):
+    def assert_solution(self, pizza, minimum, limit, **options):
         original = pizza.copy()
-        score, slices = solve(pizza, minimum, limit)
+        score, slices = solve(pizza, minimum, limit, **options)
         np.testing.assert_array_equal(original, pizza)
         used = np.zeros(pizza.shape, dtype=bool)
         for r, c, bottom, right in slices:
@@ -49,6 +78,76 @@ class SolverTest(unittest.TestCase):
             pizza = rng.integers(0, 2, (rows, cols))
             for minimum, limit in [(1, 3), (2, 7), (3, 9)]:
                 self.assert_solution(pizza, minimum, limit)
+
+    def test_pair_scores_match_every_two_by_four_pizza(self):
+        # Evaluate 256 boards in one pass. Ignore starts between boards.
+        boards = ((np.arange(256)[:, None] >> np.arange(8)) & 1).reshape(256, 2, 4)
+        matrix = boards.reshape(-1, 4)
+        prefix = np.pad(matrix.cumsum(1), ((0, 0), (1, 0)))
+        for minimum, limit in ((1, 3), (2, 4), (1, 5)):
+            scores, _ = pair_scores(prefix, minimum, limit)
+            expected = [exhaustive_score(board, minimum, limit) for board in boards]
+            np.testing.assert_array_equal(scores[::2], expected)
+
+    def test_mixed_rectangles_win_in_both_orientations(self):
+        pizza = np.array([[0, 0, 0, 0, 1], [1, 0, 1, 0, 1]])
+        for board in (pizza, pizza.T):
+            self.assertEqual(solve(board, 1, 3, fast=True)[0], 8)
+            self.assertEqual(self.assert_solution(board, 1, 3)[0], 9)
+
+    def test_long_rows_and_rotations(self):
+        rng = np.random.default_rng(2026)
+        for width in (21, 53, 137):
+            for minimum, limit in ((1, 5), (3, 10), (6, 14)):
+                board = rng.integers(0, 2, size=(2, width), dtype=np.uint8)
+                score, _ = self.assert_solution(board, minimum, limit)
+                self.assertGreaterEqual(score, solve(board, minimum, limit, fast=True)[0])
+                self.assertEqual(score, self.assert_solution(board.T, minimum, limit)[0])
+
+    def test_refinement_locks_crossing_slices_and_converges(self):
+        board = np.array([
+            [0, 1, 0, 1, 1, 0, 1],
+            [0, 1, 1, 1, 0, 1, 1],
+            [0, 0, 0, 0, 0, 1, 1],
+            [0, 0, 0, 1, 1, 1, 0],
+            [0, 1, 1, 1, 0, 1, 1],
+        ])
+        self.assertEqual(solve(board, 2, 4)[0], 16)
+        improved = self.assert_solution(board, 2, 4, refine=2)
+        self.assertEqual(improved[0], 20)
+        self.assertEqual(self.assert_solution(board, 2, 4, refine=100), improved)
+        with self.assertRaises(ValueError):
+            solve(board, 2, 4, refine=-1)
+        with self.assertRaises(ValueError):
+            solve(board, 2, 4, fast=True, refine=1)
+
+    def test_wide_rows_do_not_overflow_the_trace(self):
+        # Width 65,536 cannot fit into the previous uint16 trace.
+        board = np.tile(np.array([[0, 1]], dtype=np.uint8), 32768)
+        prefix = np.pad(board.cumsum(1), ((1, 0), (1, 0)))
+        scores, widths = strip_scores(prefix, 1, 32768, 65536)
+        self.assertEqual(int(scores[0]), 65536)
+        self.assertEqual(int(widths[-1, 0]), 65536)
+
+    def test_failed_publication_preserves_previous_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp, "answer")
+            out.write_text("previous")
+            with patch("app.os.replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                construct_output_file([(0, 0, 0, 1)], out)
+            self.assertEqual(out.read_text(), "previous")
+            self.assertEqual(list(out.parent.iterdir()), [out])
+
+    def test_cli_will_not_overwrite_its_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "input")
+            data = "1 2 1 4\nTM\n"
+            path.write_text(data)
+            args = ["app.py", str(path), "-o", str(path)]
+            with patch("sys.argv", args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                AmazingPizza()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(path.read_text(), data)
 
     def test_invalid_input(self):
         with tempfile.TemporaryDirectory() as tmp:
