@@ -1,190 +1,116 @@
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
+"""Cut a Hash Code pizza into disjoint rectangles using two levels of DP."""
 
-dict_map = {'T': 1, 'M': 0}
+import argparse
+from pathlib import Path
+
+import numpy as np
 
 
 def read_input_file(filename):
-    print("reading file: " + filename + "...")
-    with open(filename, 'r') as f:
-        line = f.readline()
-        height, width, min_ings, max_cells = [int(n) for n in line.split()]
-        pizza = np.zeros([height, width])
+    with open(filename, encoding="ascii") as source:
+        height, width, minimum, limit = map(int, source.readline().split())
+        if min(height, width, minimum, limit) < 1:
+            raise ValueError("Dimensions and constraints must be positive")
+        pizza = np.empty((height, width), dtype=np.uint8)
         for row in range(height):
-            pizza[row] = (list(map(dict_map.get, [str(n) for n in f.readline().strip()])))
-    print("reading file: " + filename + " Done :)")
-    return pizza, height, width, min_ings, max_cells
+            ingredients = source.readline().strip()
+            if len(ingredients) != width or set(ingredients) - {"M", "T"}:
+                raise ValueError(f"Invalid pizza row {row + 1}")
+            pizza[row] = [cell == "T" for cell in ingredients]
+        if source.read().strip():
+            raise ValueError("Unexpected rows after pizza")
+    return pizza, height, width, minimum, limit
 
 
-def construct_output_file(Plate):
-    outputfile = 'output.in'
-    with open(outputfile, 'w') as f:
-        f.write(str(len(Plate.slices))+"\n")
-        for slice in Plate.slices:
-            f.write(str(slice.row_start)+" "+str(slice.row_end)+" "+str(slice.col_start)+" "+str(slice.col_end)+"\n")
-    return
-
-def print_matrix(matrix):
-    cmap = plt.cm.jet
-    cmap.set_bad('white', 1.)
-    plt.imshow(matrix, interpolation='nearest', cmap=cmap, extent=(0.5, 10.5, 0.5, 10.5))
-    plt.colorbar()
-    plt.show()
-
-class Pizza():
-    def __init__(self, pizza, width, height):
-        self.pizza = pizza
-        self.width = width
-        self.height = height
+def strip_scores(prefix, height, minimum, limit):
+    """Solve every strip of this height at once, from left to right."""
+    # Column-major storage keeps the vector of all strip starts contiguous.
+    tomatoes = (prefix[height:] - prefix[:-height]).T.copy()
+    scores = np.zeros_like(tomatoes)
+    choices = np.zeros_like(tomatoes, dtype=np.uint16)
+    min_width = (2 * minimum + height - 1) // height
+    for end in range(1, len(scores)):
+        scores[end] = scores[end - 1]  # Leave this column unused.
+        for width in range(min_width, min(end, limit // height) + 1):
+            area = width * height
+            count = tomatoes[end] - tomatoes[end - width]
+            candidate = scores[end - width] + area
+            better = (candidate > scores[end]) & (count >= minimum) & (area - count >= minimum)
+            scores[end, better] = candidate[better]
+            choices[end, better] = width
+    return scores[-1], choices
 
 
-class Plate():
-    def __init__(self):
-        self.slices = []
+def partition(pizza, minimum, limit):
+    rows, cols = pizza.shape
+    prefix = np.zeros((rows + 1, cols + 1), dtype=np.int32)
+    prefix[1:, 1:] = pizza.cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
 
-    def NumberOfSlice(self):
-        return len(self.slices)
+    # Store only final scores for all strips. Recompute the cuts for chosen
+    # strips in batches during reconstruction to keep memory bounded.
+    scores = {}
+    for height in range(1, min(rows, limit) + 1):
+        if (2 * minimum + height - 1) // height <= min(cols, limit // height):
+            scores[height] = strip_scores(prefix, height, minimum, limit)[0].copy()
 
-    def Serve(self):
-        pass
+    best = [0] * (rows + 1)
+    cuts = [0] * (rows + 1)
+    for end in range(1, rows + 1):
+        best[end] = best[end - 1]
+        for height, values in scores.items():
+            if height > end:
+                break
+            candidate = best[end - height] + int(values[end - height])
+            if candidate > best[end]:
+                best[end], cuts[end] = candidate, height
 
-
-class Slice():
-    def __init__(self, row_start, col_start, row_end, col_end, slice_array):
-        self.row_start = row_start
-        self.col_start = col_start
-        self.row_end = row_end
-        self.col_end = col_end
-        self.slice = slice_array
-        self.cells = self.CountCells()
-        self.tomatos,self.mushrooms = self.CountIngs()
-        self.nan = self.CountNan()
-
-    def CountNan(self):
-        return np.isnan(self.slice).sum()
-
-    def CountIngs(self):
-        return self.slice.sum(),self.cells - self.slice.sum()
-
-    def CountCells(self):
-        #if self.col_end-self.col_start == 0:
-            #width_of_slice = 1
-        #else:
-            #width_of_slice = self.col_end-self.col_start
-        #if self.row_end-self.row_start == 0:
-            #length_of_slice = 1
-        #else:
-            #length_of_slice  = self.row_end-self.row_start
-        #return width_of_slice * length_of_slice
-
-        width_of_slice = self.slice.shape[0]
-        try:
-            length_of_slice = self.slice.shape[1]
-        except IndexError:
-            length_of_slice = 1
-        return width_of_slice * length_of_slice
-        #return self.slice.shape[0]*self.slice.shape[1]
+    strips = {}
+    end = rows
+    while end:
+        height = cuts[end]
+        if height:
+            strips.setdefault(height, []).append(end - height)
+        end -= height or 1
+    slices = []
+    for height, starts in strips.items():
+        _, choices = strip_scores(prefix, height, minimum, limit)
+        for row in starts:
+            col = cols
+            while col:
+                width = int(choices[col, row])
+                if width:
+                    slices.append((row, col - width, row + height - 1, col - 1))
+                col -= width or 1
+    return best[-1], slices
 
 
+def solve(pizza, minimum, limit):
+    """Choose the better of horizontal and vertical partitions."""
+    score, slices = partition(pizza, minimum, limit)
+    if score < pizza.size:
+        other, rotated = partition(pizza.T, minimum, limit)
+        if other > score:
+            return other, sorted((c, r, d, b) for r, c, b, d in rotated)
+    return score, sorted(slices)
 
-class Pizzaiolo():
-    def __init__(self, Pizza, Plate, min_ings, max_cells):
-        self.Pizza = Pizza
-        self.Plate = Plate
-        self.min_ings = min_ings
-        self.max_cells = max_cells
-        self.best,self.key_min = self.ThinkAboutBest()
 
-    def Checkconstraint(self, Slice):
-        tomatos = Slice.tomatos
-        mushrooms = Slice.mushrooms
-        cells = Slice.cells
-        nan = Slice.nan
-        dico_bool =  {"min_ings":False , "max_cells":False, "nan":False}
-        if tomatos <= self.min_ings and mushrooms <= self.min_ings:
-            dico_bool["min_ings"] = True
-        if cells <= self.max_cells:
-            dico_bool["max_cells"] = True
-        if nan == 0:
-            dico_bool["nan"] = True
-        if dico_bool["min_ings"] and dico_bool["max_cells"] and dico_bool["nan"]:
-            response = True
-        else:
-            response = False
-        return response,dico_bool
-
-    def AddSlicetoPlate(self, current_slice):
-        self.Plate.slices.append(current_slice)
-        pass
-
-    def CuteSlice(self, row_start, col_start, row_end, col_end, slice_array):
-        new_slice = Slice(row_start, col_start, row_end, col_end,slice_array)
-        for row in range(new_slice.row_start, new_slice.row_end + 1):
-            for col in range(new_slice.col_start, new_slice.col_end + 1):
-                print(self.Pizza.pizza)
-                self.Pizza.pizza[row, col] = np.nan
-        return new_slice
-
-    def CheckSlice(self, new_slice):
-        response, dico_bool = self.Checkconstraint(new_slice)
-        if response:
-            self.AddSlicetoPlate(new_slice)
-        else:
-            del new_slice
-
-    def MakeSlices(self):
-        pizza = self.Pizza.pizza
-
-        for i in range(1,self.max_cells+1):
-            for row in range(self.Pizza.width):
-                for col in range(self.Pizza.height):
-                    row_start = row - i
-                    col_start = col - i
-                    row_end = row + i
-                    col_end = col + i
-                    if col_end > self.Pizza.width:
-                        col_end = self.Pizza.width - 1
-                    if row_end >  self.Pizza.height:
-                        row_end = self.Pizza.height - 1
-                    if row_start < 0:
-                        row_start = 0
-                    if row_end < 0:
-                        row_end = 0
-                    slice_array = pizza[row_start:row_end,col_start:col_end]
-
-                    if slice_array.shape[1] == 0:
-                        continue
-                    slice_tmp = Slice(row_start, col_start, row_end, col_end, slice_array)
-                    response, dico_bool = self.Checkconstraint(slice_tmp)
-                    if not response:
-                        del slice_tmp
-                    else:
-                        slice = self.CuteSlice(row_start, col_start, row_end, col_end, slice_array)
-                        self.CheckSlice(slice)
-                        self.AddSlicetoPlate(slice)
-
-        pass
-
-    def ThinkAboutBest(self):
-        unique, counts = np.unique(self.Pizza.pizza, return_counts=True)
-        dico = dict(zip(unique, counts))
-        key_min = min(dico.keys(), key=(lambda k: dico[k]))
-        best=int(dico[key_min]/self.min_ings)
-        print("The best cut may be: "+str(best)+" depending of: "+str(key_min))
-        return best,key_min
+def construct_output_file(slices, filename="output.in"):
+    with open(filename, "w", encoding="ascii", newline="\n") as output:
+        print(len(slices), file=output)
+        for coords in slices:
+            print(*coords, file=output)
 
 
 def AmazingPizza():
-    filename = 'files/input/small.in'
-    pizza, height, width,min_ings, max_cells = read_input_file(filename)
-    pizza = Pizza(pizza,height, width)
-    print_matrix(pizza.pizza)
-    pizzaiolo = Pizzaiolo(pizza, Plate(),min_ings, max_cells)
-    pizzaiolo.MakeSlices()
-    construct_output_file(pizzaiolo.Plate)
-    print_matrix(pizzaiolo.Pizza.pizza)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", nargs="?", type=Path, default=Path("files/input/small.in"))
+    parser.add_argument("-o", "--output", type=Path, default=Path("output.in"))
+    args = parser.parse_args()
+    pizza, height, width, minimum, limit = read_input_file(args.input)
+    score, slices = solve(pizza, minimum, limit)
+    construct_output_file(slices, args.output)
+    print(f"{score}/{height * width} cells covered in {len(slices)} slices")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     AmazingPizza()
