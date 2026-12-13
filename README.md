@@ -33,7 +33,7 @@ The results below are covered cells on the bundled examples.
 | example | 15 | 15 | 15 | 15 |
 | small | 42 | 42 | 42 | 42 |
 | medium | 50,000 | 49,535 | 49,927 | 49,948 |
-| big | 1,000,000 | 859,648 | 934,923 | 939,968 |
+| big | 1,000,000 | 859,648 | 935,715 | 940,494 |
 
 - `--fast` partitions the pizza into strips. Every cut in a strip spans its
   full height. Prefix sums count ingredients and a rolling score array avoids
@@ -44,12 +44,23 @@ The results below are covered cells on the bundled examples.
   maximum slice width of each other are needed. For unusually large inputs
   the solver falls back to simple strips if the extra score and decision
   arrays would exceed 40 MiB or a width needs more than one byte.
+- For pizzas with at most 42 cells, the default and refinement modes solve
+  the entire board exactly. They scan across the shorter dimension. Each
+  state either skips the first uncovered cell or starts a legal rectangle
+  there. A bit mask records the remaining cells.
 - `--refine N` spends additional time improving the selected orientation.
   In each round it tries adjacent row pairs, first at even and then at odd
   offsets. A rectangle crossing a pair boundary is locked. The solver
   accepts only strict improvements and stops when a round adds no cells.
 
-These are deterministic heuristics. The row-pair subproblem is solved
-exactly, but a different arrangement of strips can still improve the
-overall result. The tests compare the pair scores with an exhaustive
-enumeration of all 256 two-by-four pizzas for three sets of constraints.
+On larger boards the default and refinement modes also look for extra
+rectangles in the unused space across strip boundaries. When there are up
+to 256 candidates, the solver separates independent overlap groups and
+compares competing cuts. After 8,192 cached states it follows the largest
+remaining compatible cuts. With more candidates, it streams them in
+decreasing area order. Existing cuts are preserved. Refinement compares
+both filled plans and never keeps a lower score than the default.
+
+The search is deterministic. Above 42 cells only the row-pair subproblems
+are guaranteed optimal. The tests compare those scores with exhaustive
+enumeration for all 256 two-by-four pizzas under three sets of constraints.

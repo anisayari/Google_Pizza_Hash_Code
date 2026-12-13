@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from itertools import chain, islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -234,12 +235,153 @@ def refine_pairs(pizza, minimum, limit, score, slices, rounds):
     return score, slices
 
 
+def _small_pizza(pizza, minimum, limit):
+    """Solve a small pizza exactly, scanning across its shorter dimension."""
+    rotated = pizza.shape[0] < pizza.shape[1]
+    board = pizza.T if rotated else pizza
+    rows, cols = board.shape
+    candidates = [[] for _ in range(board.size)]
+    for row in range(rows):
+        for col in range(cols):
+            options = candidates[row * cols + col]
+            for height in range(1, min(rows - row, limit) + 1):
+                for width in range(1, min(cols - col, limit // height) + 1):
+                    area = height * width
+                    if area < 2 * minimum:
+                        continue
+                    count = int(board[row:row + height, col:col + width].sum())
+                    if minimum <= count <= area - minimum:
+                        row_bits = ((1 << width) - 1) << col
+                        mask = sum(row_bits << (r * cols) for r in range(row, row + height))
+                        options.append((area, mask, (row, col, row + height - 1, col + width - 1)))
+            options.sort(reverse=True)
+
+    # Either the first free cell stays empty or it is the top left of a
+    # new rectangle. Every other possible anchor is already unavailable.
+    memo = {0: (0, 0, None)}
+
+    def search(free, upper):
+        if free in memo:
+            return memo[free][0]
+        first = free & -free
+        best, used, cut = 0, first, None
+        for area, mask, rectangle in candidates[first.bit_length() - 1]:
+            if free & mask == mask:
+                score = area + search(free ^ mask, upper - area)
+                if score > best:
+                    best, used, cut = score, mask, rectangle
+                    if best == upper:
+                        break
+        if best < upper:
+            skip = search(free ^ first, upper - 1)
+            if skip > best:
+                best, used, cut = skip, first, None
+        memo[free] = best, used, cut
+        return best
+
+    free = (1 << board.size) - 1
+    score = search(free, board.size)
+    slices = []
+    while free:
+        _, used, cut = memo[free]
+        if cut is not None:
+            row, col, bottom, right = cut
+            slices.append((col, row, right, bottom) if rotated else cut)
+        free ^= used
+    return score, sorted(slices)
+
+
+def _gap_selection(candidates):
+    """Choose compatible extra rectangles, with a bounded search budget."""
+    candidates = iter(candidates)
+    parts = list(islice(candidates, 257))
+    if len(parts) > 256:
+        # Continue in decreasing area order and check overlaps when placing.
+        return chain(parts, candidates)
+    conflicts = [1 << i for i in range(len(parts))]
+    for i, (_, (top, left, bottom, right)) in enumerate(parts):
+        for j in range(i):
+            _, (other_top, other_left, other_bottom, other_right) = parts[j]
+            if top <= other_bottom and left <= other_right and bottom >= other_top and right >= other_left:
+                conflicts[i] |= 1 << j
+                conflicts[j] |= 1 << i
+
+    memo = {0: (0, 0)}
+
+    def select(mask):
+        if mask in memo:
+            return memo[mask]
+        first = mask & -mask
+        index = first.bit_length() - 1
+        area, chosen = select(mask & ~conflicts[index])
+        best = area + parts[index][0], chosen | first
+        # After the budget is spent, follow only the largest-first branch.
+        if len(memo) < 8192:
+            skipped = select(mask ^ first)
+            if skipped[0] > best[0]:
+                best = skipped
+        memo[mask] = best
+        return best
+
+    # Disconnected overlap groups can be solved independently.
+    remaining = (1 << len(parts)) - 1
+    selected = 0
+    while remaining:
+        group = 0
+        frontier = remaining & -remaining
+        while frontier:
+            bit = frontier & -frontier
+            group |= bit
+            frontier = (frontier | conflicts[bit.bit_length() - 1]) & ~group
+        selected |= select(group)[1]
+        remaining ^= group
+    return (part for i, part in enumerate(parts) if selected & (1 << i))
+
+
+def _fill_gaps(pizza, minimum, limit, score, slices):
+    """Add legal cuts in the uncovered cells, including across strip boundaries."""
+    limit = min(limit, pizza.size - score)
+    if limit < 2 * minimum:
+        return score, slices
+    rows, cols = pizza.shape
+    # A covered cell alone exceeds any possible ingredient count.
+    dtype = np.int32 if pizza.size * (limit + 1) <= np.iinfo(np.int32).max else np.int64
+    grid = pizza.astype(dtype)
+    for top, left, bottom, right in slices:
+        grid[top:bottom + 1, left:right + 1] = limit + 1
+    prefix = np.zeros((rows + 1, cols + 1), dtype=dtype)
+    grid.cumsum(0, out=prefix[1:, 1:])
+    prefix.cumsum(1, out=prefix)
+
+    def candidates():
+        shapes = ((h * w, h, w) for h in range(1, min(rows, limit) + 1)
+                  for w in range((2 * minimum + h - 1) // h, min(cols, limit // h) + 1))
+        for area, h, w in sorted(shapes, reverse=True):
+            count = prefix[h:, w:] - prefix[:-h, w:] - prefix[h:, :-w] + prefix[:-h, :-w]
+            valid = (count >= minimum) & (count <= area - minimum)
+            for row, col in zip(*np.nonzero(valid)):
+                r, c = int(row), int(col)
+                yield area, (r, c, r + h - 1, c + w - 1)
+
+    extra = []
+    for area, rectangle in _gap_selection(candidates()):
+        top, left, bottom, right = rectangle
+        part = grid[top:bottom + 1, left:right + 1]
+        if part.max() <= 1:
+            part[:] = limit + 1
+            score += area
+            extra.append(rectangle)
+    return score, slices + extra
+
+
 def solve(pizza, minimum, limit, *, fast=False, refine=0):
     """Choose the better orientation, then optionally improve adjacent pairs."""
     if refine < 0 or (fast and refine):
         raise ValueError("Refinement must be nonnegative and requires mixed cuts")
     if minimum < 1 or limit < 1:
         raise ValueError("Slice constraints must be positive")
+    if pizza.ndim != 2 or not np.all((pizza == 0) | (pizza == 1)):
+        raise ValueError("Expected a two-dimensional grid of zeros and ones")
     if limit < 2 * minimum or pizza.size < 2 * minimum:
         return 0, []
     tomatoes = int(pizza.sum())
@@ -247,6 +389,8 @@ def solve(pizza, minimum, limit, *, fast=False, refine=0):
         return 0, []
     if pizza.size <= limit:
         return pizza.size, [(0, 0, pizza.shape[0] - 1, pizza.shape[1] - 1)]
+    if not fast and pizza.size <= 42:
+        return _small_pizza(pizza, minimum, limit)
     score, slices = partition(pizza, minimum, limit, fast=fast)
     transpose = False
     if score < pizza.size:
@@ -254,9 +398,16 @@ def solve(pizza, minimum, limit, *, fast=False, refine=0):
         if other > score:
             transpose = True
             score, slices = other, rotated
-    if refine and score < pizza.size:
+    if not fast and score < pizza.size:
         board = pizza.T if transpose else pizza
-        score, slices = refine_pairs(board, minimum, limit, score, slices, refine)
+        initial = _fill_gaps(board, minimum, limit, score, slices)
+        if refine and initial[0] < pizza.size:
+            refined = refine_pairs(board, minimum, limit, score, slices, refine)
+            if refined[0] > score:
+                candidate = _fill_gaps(board, minimum, limit, *refined)
+                if candidate[0] > initial[0]:
+                    initial = candidate
+        score, slices = initial
     if transpose:
         slices = [(c, r, d, b) for r, c, b, d in slices]
     return score, sorted(slices)
